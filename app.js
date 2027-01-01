@@ -2,7 +2,7 @@
 // Direct detection of red/blue puck plastic (no stickers needed!)
 
 (() => {
-  const BUILD = "v0.32";
+  const BUILD = "v0.33";
   
   const $ = (sel) => document.querySelector(sel);
   const video = $("#video");
@@ -1000,7 +1000,7 @@
     if (mode === "calibrate_lines") {
       return `
         <h3>Step 2/3: Boundaries</h3>
-        <div class="hint">Drag the line segments to match the score boundaries (10|8, 8|7, 7|-10).</div>
+        <div class="hint">Drag the middle of a green line to move it. Drag either end to adjust its angle or length.</div>
         ${common}
         <div class="row">
           <button class="btn grow" id="btnBack">Back</button>
@@ -3010,8 +3010,10 @@
 
     // Draw boundary lines
     if (State.mode !== "calibrate_triangle") {
-      ctx.strokeStyle = "rgba(54,211,153,0.8)";
-      geo.lines.forEach(L => {
+      geo.lines.forEach((L, idx) => {
+        const active = isCalibrating && State.drag?.idx === idx;
+        ctx.strokeStyle = active ? "#c2ffe7" : "rgba(54,211,153,0.8)";
+        ctx.lineWidth = active ? Math.max(3 * devicePixelRatio, t) : t;
         const p1 = scale(L.p1), p2 = scale(L.p2);
         ctx.beginPath();
         ctx.moveTo(p1.x, p1.y);
@@ -3022,12 +3024,22 @@
     
     // Draw handles during calibration
     if (State.mode.startsWith("calibrate")) {
-      function drawHandle(p, label, color) {
+      function drawHandle(p, label, color, active) {
         ctx.save();
         ctx.fillStyle = color;
         ctx.strokeStyle = "rgba(0,0,0,0.5)";
         ctx.lineWidth = 2*devicePixelRatio;
-        const rad = 8 * devicePixelRatio;
+        const rad = 11 * devicePixelRatio;
+        if (active) {
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, 26 * devicePixelRatio, 0, Math.PI * 2);
+          ctx.fillStyle = "rgba(255,255,255,0.16)";
+          ctx.strokeStyle = "#fff";
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = color;
+          ctx.strokeStyle = "#fff";
+        }
         ctx.beginPath();
         ctx.arc(p.x, p.y, rad, 0, Math.PI*2);
         ctx.fill();
@@ -3039,14 +3051,16 @@
         ctx.restore();
       }
       
-      drawHandle(A, "A", "rgba(251,191,36,0.9)");
-      drawHandle(B, "B", "rgba(251,191,36,0.9)");
-      drawHandle(C, "C (tip)", "rgba(251,191,36,0.9)");
+      const drag = State.drag;
+      drawHandle(A, "A", "rgba(251,191,36,0.9)", drag?.key === "A");
+      drawHandle(B, "B", "rgba(251,191,36,0.9)", drag?.key === "B");
+      drawHandle(C, "C (tip)", "rgba(251,191,36,0.9)", drag?.key === "C");
       
       if (State.mode !== "calibrate_triangle") {
         cfg.lines.forEach((L, idx) => {
-          drawHandle(scale(L.p1), `${idx+1}a`, "rgba(54,211,153,0.9)");
-          drawHandle(scale(L.p2), `${idx+1}b`, "rgba(54,211,153,0.9)");
+          const active = drag?.idx === idx;
+          drawHandle(scale(L.p1), `${idx+1}a`, "rgba(54,211,153,0.9)", active && drag.end !== "p2");
+          drawHandle(scale(L.p2), `${idx+1}b`, "rgba(54,211,153,0.9)", active && drag.end !== "p1");
         });
       }
       
@@ -3215,7 +3229,7 @@
     };
   }
   
-  function hitTestHandles(pos) {
+  function hitTestHandles(pos, touch) {
     const cfg = State.config;
     const handles = [];
     
@@ -3240,15 +3254,29 @@
       handles.push({ type:"distCenter", p: scale({ x: dcx, y: dcy }) });
     }
     
-    const R = 12 * devicePixelRatio;
+    // Prefer the nearest handle when the larger finger targets overlap.
+    let best = null;
+    let closest = (touch ? 26 : 12) * devicePixelRatio;
     for (const h of handles) {
-      if (Math.hypot(pos.x - h.p.x, pos.y - h.p.y) <= R) return h;
+      const d = dist(pos, h.p);
+      if (d <= closest) { best = h; closest = d; }
     }
-    return null;
+    if (best || State.mode === "calibrate_triangle") return best;
+
+    closest = (touch ? 22 : 8) * devicePixelRatio;
+    cfg.lines.forEach((line, idx) => {
+      const d = distancePointToSegment(pos, scale(line.p1), scale(line.p2));
+      if (d <= closest) {
+        closest = d;
+        best = { type: "segment", idx, line };
+      }
+    });
+    return best;
   }
   
   overlay.addEventListener("pointerdown", (evt) => {
-    overlay.setPointerCapture(evt.pointerId);
+    if (!State.mode.startsWith("calibrate") || evt.button !== 0 || !evt.isPrimary) return;
+    if (State.drag && State.drag.type !== "sample") return;
     const pos = getPointerPos(evt);
     
     // Color sampling
@@ -3258,40 +3286,52 @@
       return;
     }
     
-    if (!State.mode.startsWith("calibrate")) return;
-    const hit = hitTestHandles(pos);
-    if (hit) {
-      State.drag = { ...hit, offset: { dx: pos.x - hit.p.x, dy: pos.y - hit.p.y } };
-    }
+    const hit = hitTestHandles(pos, evt.pointerType === "touch");
+    if (!hit) return;
+    overlay.setPointerCapture(evt.pointerId);
+    State.drag = { ...hit, pointerId: evt.pointerId, start: unscale(pos) };
   });
   
   overlay.addEventListener("pointermove", (evt) => {
-    if (!State.drag || State.drag.type === "sample") return;
-    if (!State.mode.startsWith("calibrate")) return;
-    
-    const pos = getPointerPos(evt);
-    const p = { x: pos.x - State.drag.offset.dx, y: pos.y - State.drag.offset.dy };
-    const u = unscale(p);
-    
-    if (State.drag.type === "tri") {
-      State.config.tri[State.drag.key] = { x: u.x, y: u.y };
-      saveConfig();
-    } else if (State.drag.type === "line") {
-      State.config.lines[State.drag.idx][State.drag.end] = { x: u.x, y: u.y };
-      saveConfig();
-    } else if (State.drag.type === "distCenter") {
+    const drag = State.drag;
+    if (drag?.pointerId !== evt.pointerId) return;
+    const pos = unscale(getPointerPos(evt));
+    const w = overlay.width / devicePixelRatio, h = overlay.height / devicePixelRatio;
+    const dx = pos.x - drag.start.x, dy = pos.y - drag.start.y;
+    drag.moved = true;
+
+    // Use the original grab point, so the line doesn't jump under the finger.
+    if (drag.type === "segment") {
+      const { p1, p2 } = drag.line;
+      const tx = clamp(dx, -Math.min(p1.x, p2.x), w - Math.max(p1.x, p2.x));
+      const ty = clamp(dy, -Math.min(p1.y, p2.y), h - Math.max(p1.y, p2.y));
+      State.config.lines[drag.idx] = {
+        p1: { x: p1.x + tx, y: p1.y + ty },
+        p2: { x: p2.x + tx, y: p2.y + ty },
+      };
+      return;
+    }
+    const start = unscale(drag.p);
+    const u = { x: clamp(start.x + dx, 0, w), y: clamp(start.y + dy, 0, h) };
+    if (drag.type === "tri") {
+      State.config.tri[drag.key] = u;
+    } else if (drag.type === "line") {
+      State.config.lines[drag.idx][drag.end] = u;
+    } else if (drag.type === "distCenter") {
       if (!State.config.distortion) State.config.distortion = { k: 0, p: 0, cx: null, cy: null };
       State.config.distortion.cx = u.x;
       State.config.distortion.cy = u.y;
-      saveConfig();
     }
   });
   
-  overlay.addEventListener("pointerup", () => {
-    if (State.drag && State.drag.type !== "sample") {
-      State.drag = null;
-    }
-  });
+  function endDrag(evt) {
+    if (State.drag?.pointerId !== evt.pointerId) return;
+    if (State.drag.moved) saveConfig();
+    State.drag = null;
+  }
+  overlay.addEventListener("pointerup", endDrag);
+  overlay.addEventListener("pointercancel", endDrag);
+  overlay.addEventListener("lostpointercapture", endDrag);
   
   // ========== COLOR SAMPLING ==========
   function sampleColorAt(pos, team) {
@@ -3324,6 +3364,7 @@
     wirePanelEvents();
 
     const calibrating = State.mode.startsWith("calibrate");
+    overlay.classList.toggle("calibrating", calibrating);
     if (!calibrating) panel.parentElement.scrollTop = 0;
     const scoreHeader = $(".scoreHeader");
     const roundsSection = $(".rounds");
