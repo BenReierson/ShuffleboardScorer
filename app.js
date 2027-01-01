@@ -2,7 +2,7 @@
 // Direct detection of red/blue puck plastic (no stickers needed!)
 
 (() => {
-  const BUILD = "v0.31";
+  const BUILD = "v0.32";
   
   const $ = (sel) => document.querySelector(sel);
   const video = $("#video");
@@ -63,6 +63,7 @@
 
   if (chkDrift) chkDrift.addEventListener("change", () => {
     driftFeatureEnabled = chkDrift.checked;
+    resetTracking();
     
       // Attempt ArUco marker detection for drift compensation (only if feature enabled)
       let marker = null;
@@ -317,7 +318,8 @@
     drag: null,
     config: null,
     game: null,
-    detectCache: { ts: 0, pucks: [] },
+    detectCache: null,
+    scoring: null,
     testImage: null,
     loopRunning: false,
     drift: {
@@ -435,6 +437,9 @@
   }
   
   function saveConfig() {
+    // Calibration already bypasses tracking. Keep its scan throttle while
+    // a slider or a geometry handle is being dragged.
+    if (!State.mode.startsWith("calibrate")) resetTracking();
     try {
       localStorage.setItem(LS_KEY, JSON.stringify(State.config));
     } catch (e) {
@@ -456,6 +461,7 @@
   
   // ========== CAMERA ==========
   async function startCamera(deviceId) {
+    resetTracking();
     try {
       // Stop any existing stream before switching
       if (video.srcObject) {
@@ -493,8 +499,10 @@
       }
 
       resizeCanvases();
-      State.loopRunning = true;
-      requestAnimationFrame(loop);
+      if (!State.loopRunning) {
+        State.loopRunning = true;
+        requestAnimationFrame(loop);
+      }
     } catch (err) {
       console.error(err);
       setStatus("Camera blocked", "bad");
@@ -541,6 +549,7 @@
   }
 
   function resizeCanvases() {
+    resetTracking();
     const rect = overlay.getBoundingClientRect();
     overlay.width = Math.round(rect.width * devicePixelRatio);
     overlay.height = Math.round(rect.height * devicePixelRatio);
@@ -548,6 +557,7 @@
     work.height = overlay.height;
   }
   window.addEventListener("resize", resizeCanvases);
+  document.addEventListener("visibilitychange", resetTracking);
   
   // ========== VIDEO COORDINATE MAPPING ==========
   //
@@ -772,24 +782,7 @@
     State.drift.missCount = 0;
   }
 
-  function rgbToHsv(r,g,b){
-    r/=255; g/=255; b/=255;
-    const max = Math.max(r,g,b), min = Math.min(r,g,b);
-    const d = max - min;
-    let h = 0;
-    if (d !== 0) {
-      switch(max){
-        case r: h = ((g-b)/d) % 6; break;
-        case g: h = ((b-r)/d) + 2; break;
-        case b: h = ((r-g)/d) + 4; break;
-      }
-      h *= 60;
-      if (h < 0) h += 360;
-    }
-    const s = max === 0 ? 0 : d / max;
-    const v = max;
-    return {h,s,v};
-  }
+  const { rgbToHsv } = PuckTracking;
 
   function hsvToRgb(h,s,v){
     const c = v * s;
@@ -821,229 +814,37 @@
     return hsvToHex(teamCfg.hueCenter, Math.min(1, teamCfg.satMin / 0.7), Math.min(1, teamCfg.valMin / 0.7));
   }
 
-  function hueDist(a,b){
-    const d = Math.abs(a-b) % 360;
-    return Math.min(d, 360-d);
-  }
-  
-  // ========== PUCK DETECTION - COMPLETELY REWRITTEN ==========
-  function detectPucks() {
-    const W = overlay.width;
-    const H = overlay.height;
+  // ========== PUCK DETECTION ==========
+  const detector = PuckTracking.createDetector();
+  const tracker = PuckTracking.createTracker();
+  const scanInterval = 125;
 
-    // Draw video into work canvas using the SAME letterbox geometry the
-    // browser uses when rendering the <video> element.  Without this, a
-    // 4:3 video in a non-4:3 container produces a coordinate warp that is
-    // zero at the center but grows toward the edges.
+  function resetTracking({ resetLight = true } = {}) {
+    if (resetLight) detector.reset();
+    tracker.reset();
+    State.detectCache = null;
+    cancelScore();
+  }
+
+  function readFrame() {
+    if (!State.testImage && (!video.srcObject || video.readyState < 2)) return null;
+    const { width, height } = work;
+    if (!width || !height) return null;
+    // Use the same letterboxing as the camera and freeze this frame for
+    // both detection and the round snapshot.
     const vr = getVideoRect();
-    wctx.clearRect(0, 0, W, H);
+    wctx.clearRect(0, 0, width, height);
     wctx.drawImage(getSource(), vr.x, vr.y, vr.w, vr.h);
-    const imageData = wctx.getImageData(0, 0, W, H);
-    const data = imageData.data;
-    
-    // Get config
-    const cfg = State.config;
-    const redCfg = cfg.red;
-    const blueCfg = cfg.blue;
-    const detCfg = cfg.detection;
-    
-    // Create masks for red and blue pixels
-    const redMask = new Uint8Array(W * H);
-    const blueMask = new Uint8Array(W * H);
-    
-    // ROI check — expand the triangle outward by the puck radius so that
-    // pucks straddling an edge still have all their pixels included in blob
-    // detection.  Without this margin the centroid of edge-straddling pucks
-    // shifts inward, causing the overlay circle to visually decentre.
-    const useROI = State.mode !== "calibrate_triangle";
-    let At, Bt, Ct;
-    if (useROI) {
-      ensureTipIsC();
-      const geo = getDriftedGeometry();
-      const A = geo.tri.A, B = geo.tri.B, C = geo.tri.C;
-      At = { x: A.x * devicePixelRatio, y: A.y * devicePixelRatio };
-      Bt = { x: B.x * devicePixelRatio, y: B.y * devicePixelRatio };
-      Ct = { x: C.x * devicePixelRatio, y: C.y * devicePixelRatio };
-
-      // Expand each vertex outward from the triangle centroid by puckRadius
-      const roiMargin = cfg.puckRadius * devicePixelRatio * 8;
-      const cx = (At.x + Bt.x + Ct.x) / 3;
-      const cy = (At.y + Bt.y + Ct.y) / 3;
-      for (const v of [At, Bt, Ct]) {
-        const dx = v.x - cx, dy = v.y - cy;
-        const d = Math.hypot(dx, dy);
-        v.x += (dx / d) * roiMargin;
-        v.y += (dy / d) * roiMargin;
-      }
-    }
-    
-    // Classify each pixel
-    for (let y = 0; y < H; y++) {
-      for (let x = 0; x < W; x++) {
-        // ROI check
-        if (useROI && !pointInTri({x,y}, At, Bt, Ct)) continue;
-        
-        const i = (y * W + x) * 4;
-        const r = data[i], g = data[i+1], b = data[i+2];
-        
-        // Skip very dark or very light pixels (metal center, glare)
-        const brightness = (r + g + b) / 3;
-        if (brightness < 30 || brightness > 240) continue;
-        
-        const hsv = rgbToHsv(r, g, b);
-        
-        // Check if it matches red
-        if (hsv.s >= redCfg.satMin && hsv.v >= redCfg.valMin) {
-          const hDist = hueDist(hsv.h, redCfg.hueCenter);
-          if (hDist <= redCfg.hueRange) {
-            // Extra check: red should actually look red (R > G and R > B)
-            if (r > g + 10 && r > b + 10) {
-              redMask[y * W + x] = 1;
-            }
-          }
-        }
-        
-        // Check if it matches blue
-        if (hsv.s >= blueCfg.satMin && hsv.v >= blueCfg.valMin) {
-          const hDist = hueDist(hsv.h, blueCfg.hueCenter);
-          if (hDist <= blueCfg.hueRange) {
-            // Extra check: blue should actually look blue (B > R and B > G)
-            if (b > r + 10 && b > g + 10) {
-              blueMask[y * W + x] = 1;
-            }
-          }
-        }
-      }
-    }
-    
-    // Find blobs using flood fill
-    function findBlobs(mask, team) {
-      const visited = new Uint8Array(mask.length);
-      const blobs = [];
-      
-      for (let y = 0; y < H; y++) {
-        for (let x = 0; x < W; x++) {
-          const i = y * W + x;
-          if (!mask[i] || visited[i]) continue;
-          
-          // Flood fill to find connected component
-          const stack = [i];
-          visited[i] = 1;
-          
-          let area = 0, sumX = 0, sumY = 0;
-          let minX = x, maxX = x, minY = y, maxY = y;
-          
-          while (stack.length > 0) {
-            const idx = stack.pop();
-            const px = idx % W;
-            const py = Math.floor(idx / W);
-            
-            area++;
-            sumX += px;
-            sumY += py;
-            
-            minX = Math.min(minX, px);
-            maxX = Math.max(maxX, px);
-            minY = Math.min(minY, py);
-            maxY = Math.max(maxY, py);
-            
-            // Check 4 neighbors
-            const neighbors = [
-              idx - W,     // up
-              idx + W,     // down
-              idx - 1,     // left
-              idx + 1,     // right
-            ];
-            
-            for (const ni of neighbors) {
-              if (ni < 0 || ni >= mask.length) continue;
-              const nx = ni % W;
-              const ny = Math.floor(ni / W);
-              
-              // Boundary check
-              if (Math.abs(nx - px) > 1 || Math.abs(ny - py) > 1) continue;
-              
-              if (mask[ni] && !visited[ni]) {
-                visited[ni] = 1;
-                stack.push(ni);
-              }
-            }
-          }
-          
-          // Calculate blob properties
-          const cx = sumX / area;
-          const cy = sumY / area;
-          const w = maxX - minX + 1;
-          const h = maxY - minY + 1;
-          
-          // Circularity: how close to a circle is this blob?
-          // Perfect circle: area = π*r², perimeter = 2*π*r
-          // Circularity = 4*π*area / perimeter²
-          // For our purposes, we'll use a simpler metric: area / (w*h)
-          const circularity = area / (w * h);
-          
-          blobs.push({
-            team,
-            x: cx / devicePixelRatio,
-            y: cy / devicePixelRatio,
-            area,
-            width: w,
-            height: h,
-            circularity,
-          });
-        }
-      }
-      
-      return blobs;
-    }
-    
-    const redBlobs = findBlobs(redMask, "red");
-    const blueBlobs = findBlobs(blueMask, "blue");
-    
-    // Filter blobs
-    function filterBlobs(blobs) {
-      return blobs.filter(b => {
-        // Area check
-        if (b.area < detCfg.minBlobArea || b.area > detCfg.maxBlobArea) return false;
-        
-        // Circularity check
-        if (b.circularity < detCfg.minCircularity) return false;
-        
-        // Aspect ratio check (should be roughly circular)
-        const ar = b.width / b.height;
-        if (ar < 0.5 || ar > 2.0) return false;
-        
-        return true;
-      }).map(b => {
-        // Apply radial position correction before anything else uses the coords.
-        // Both the overlay circle and the collision check will use corrected x,y.
-        const corrected = correctPuckPosition(b.x, b.y);
-        return {
-          team: b.team,
-          x: corrected.x,
-          y: corrected.y,
-          _rawX: b.x,   // keep for debug
-          _rawY: b.y,
-          radius: State.config.puckRadius,
-          _debug: { area: b.area, circ: b.circularity.toFixed(2) }
-        };
-      }).sort((a,b) => b._debug.area - a._debug.area).slice(0, 8);
-    }
-    
-    const redPucks = filterBlobs(redBlobs);
-    const bluePucks = filterBlobs(blueBlobs);
-    
-    const allPucks = [...redPucks, ...bluePucks];
-    allPucks._debug = {
-      redBlobs: redBlobs.length,
-      blueBlobs: blueBlobs.length,
-      redPucks: redPucks.length,
-      bluePucks: bluePucks.length,
-    };
-    
-    return allPucks;
+    return wctx.getImageData(0, 0, width, height);
   }
-  
+
+  function detectPucks(frame) {
+    const tri = State.mode === "calibrate_triangle" ? null : getDriftedGeometry().tri;
+    return detector.detect(frame, State.config, {
+      scale: devicePixelRatio, tri, radiusAt: effectivePuckRadius,
+    }).map(p => ({ team: p.team, ...correctPuckPosition(p.x, p.y) }));
+  }
+
   // ========== SCORING ==========
   function scoreRound(pucks) {
     ensureTipIsC();
@@ -1219,9 +1020,10 @@
       const blueHex = puckSwatchHex(cfg.blue);
       return `
         <h3>Step 3/3: Puck Colors</h3>
-        <div class="hint">
-          Click <b>Sample</b> then click on the puck, or click the <b>color swatch</b> to pick manually.
+        <div class="hint" id="colorFeedback" role="status">
+          Sample the colored plastic to compensate for changes in lighting, or pick a swatch manually.
         </div>
+        <div class="hint" id="colorCounts"></div>
         <div class="row">
           <label>Puck radius</label>
           <div class="grow"><input id="puckRadius" type="range" min="10" max="50" step="1" value="${cfg.puckRadius}" /></div>
@@ -1331,7 +1133,7 @@
     if (mode === "game") {
       return `
         <h3>Game Controls</h3>
-        <div class="hint">When all pucks have stopped, click <b>Score Round</b>.<br/>Press <b>Space</b> on a keyboard as a shortcut.</div>
+        <div class="hint" id="scoreHint" role="status">When all pucks have stopped, click <b>Score Round</b>.<br/>Press <b>Space</b> on a keyboard as a shortcut.</div>
         <div class="row">
           <button class="btn scoreRound grow" id="btnScoreRound">Score Round</button>
         </div>
@@ -1346,32 +1148,27 @@
   }
   
   function wirePanelEvents() {
-    const lt = $("#lineThickness");
-    if (lt) lt.oninput = (e) => { State.config.lineThickness = Number(e.target.value); saveConfig(); };
-    
-    const te = $("#touchEpsilon");
-    if (te) te.oninput = (e) => { State.config.touchEpsilon = Number(e.target.value); saveConfig(); };
-    
-    const pr = $("#puckRadius");
-    if (pr) pr.oninput = (e) => { State.config.puckRadius = Number(e.target.value); saveConfig(); };
-    
-    const rhr = $("#redHueRange");
-    if (rhr) rhr.oninput = (e) => { State.config.red.hueRange = Number(e.target.value); saveConfig(); };
-    
-    const bhr = $("#blueHueRange");
-    if (bhr) bhr.oninput = (e) => { State.config.blue.hueRange = Number(e.target.value); saveConfig(); };
-    
-    const sm = $("#satMin");
-    if (sm) sm.oninput = (e) => { 
-      State.config.red.satMin = State.config.blue.satMin = Number(e.target.value); 
-      saveConfig(); 
-    };
-    
-    const vm = $("#valMin");
-    if (vm) vm.oninput = (e) => { 
-      State.config.red.valMin = State.config.blue.valMin = Number(e.target.value); 
-      saveConfig(); 
-    };
+    function bindRange(id, update, format) {
+      const input = $("#" + id);
+      if (!input) return;
+      input.oninput = () => {
+        const value = input.valueAsNumber;
+        update(value);
+        input.closest(".row").querySelector(".badge").textContent = format(value);
+        saveConfig();
+      };
+    }
+    const cfg = State.config;
+    const pixels = v => v + "px";
+    const degrees = v => "±" + v + "°";
+    const decimal = v => v.toFixed(2);
+    bindRange("lineThickness", v => cfg.lineThickness = v, pixels);
+    bindRange("touchEpsilon", v => cfg.touchEpsilon = v, pixels);
+    bindRange("puckRadius", v => cfg.puckRadius = v, pixels);
+    bindRange("redHueRange", v => cfg.red.hueRange = v, degrees);
+    bindRange("blueHueRange", v => cfg.blue.hueRange = v, degrees);
+    bindRange("satMin", v => cfg.red.satMin = cfg.blue.satMin = v, decimal);
+    bindRange("valMin", v => cfg.red.valMin = cfg.blue.valMin = v, decimal);
 
     const dkEl = $("#distortionK");
     if (dkEl) dkEl.oninput = (e) => {
@@ -1511,6 +1308,7 @@
     
     const btnUndo = $("#btnUndoRound");
     if (btnUndo) btnUndo.onclick = () => {
+      if (State.scoring !== null) { cancelScore(); return; }
       if (!State.game || State.game.rounds.length === 0) return;
       const last = State.game.rounds.pop();
       State.game.totals.blue -= last.blue;
@@ -1538,13 +1336,13 @@
     const btnSampleRed = $("#btnSampleRed");
     if (btnSampleRed) btnSampleRed.onclick = () => {
       State.drag = { type:"sample", team:"red" };
-      hintText.textContent = "Click on the RED puck's colored plastic...";
+      $("#colorFeedback").textContent = "Tap the red plastic, avoiding reflections.";
     };
 
     const btnSampleBlue = $("#btnSampleBlue");
     if (btnSampleBlue) btnSampleBlue.onclick = () => {
       State.drag = { type:"sample", team:"blue" };
-      hintText.textContent = "Click on the BLUE puck's colored plastic...";
+      $("#colorFeedback").textContent = "Tap the blue plastic, avoiding reflections.";
     };
 
     // Color pickers
@@ -1554,8 +1352,9 @@
       State.config.red.hueCenter = Math.round(hsv.h);
       State.config.red.satMin = Math.max(0.2, hsv.s * 0.7);
       State.config.red.valMin = Math.max(0.15, hsv.v * 0.7);
+      delete State.config.red.boardLight;
       saveConfig();
-      hintText.textContent = `Red set: H=${Math.round(hsv.h)}° S=${hsv.s.toFixed(2)} V=${hsv.v.toFixed(2)}`;
+      $("#colorFeedback").textContent = `Red set to ${Math.round(hsv.h)}°.`;
     };
 
     const bluePicker = $("#blueColorPicker");
@@ -1564,8 +1363,9 @@
       State.config.blue.hueCenter = Math.round(hsv.h);
       State.config.blue.satMin = Math.max(0.2, hsv.s * 0.7);
       State.config.blue.valMin = Math.max(0.15, hsv.v * 0.7);
+      delete State.config.blue.boardLight;
       saveConfig();
-      hintText.textContent = `Blue set: H=${Math.round(hsv.h)}° S=${hsv.s.toFixed(2)} V=${hsv.v.toFixed(2)}`;
+      $("#colorFeedback").textContent = `Blue set to ${Math.round(hsv.h)}°.`;
     };
 
     // Save / Load calibration
@@ -1776,20 +1576,40 @@
       c.width  = overlay.width;
       c.height = overlay.height;
       const x  = c.getContext("2d");
-      const vr = getVideoRect();
-      x.drawImage(getSource(), vr.x, vr.y, vr.w, vr.h);
+      x.drawImage(work, 0, 0);
       x.drawImage(overlay, 0, 0);
       return c.toDataURL("image/jpeg", 0.75);
     } catch { return null; }
   }
 
   function doScoreRound() {
-    if (!State.game || State.mode !== "game") return;
+    if (!State.game || State.game.ended || State.mode !== "game" || State.scoring !== null) return;
+    const btn = $("#btnScoreRound");
+    if (!btn || !State.loopRunning) return;
+    // Wait for the next fresh scan, never score a cached or missing puck.
+    State.scoring = performance.now();
+    btn.textContent = "Checking pucks…";
+  }
 
+  function cancelScore(message) {
+    if (State.scoring === null) return;
+    State.scoring = null;
+    const btn = $("#btnScoreRound");
+    if (btn) btn.textContent = "Score Round";
+    const hint = $("#scoreHint");
+    if (hint) hint.textContent = message || "When all pucks have stopped, tap Score Round or press Space.";
+  }
+
+  function finishScore(live) {
+    if (State.scoring === null) return;
+    if (performance.now() - State.scoring > 1200) {
+      cancelScore("No steady reading yet. Check the board and try Score Round again.");
+      return;
+    }
+    if (!live || live.ts <= State.scoring || !live.settled) return;
+    cancelScore();
+    const { scored } = live;
     const screenshot = captureScreenshot();
-    const pucks = detectPucks();
-    const scored = scoreRound(pucks);
-
     // Store individual puck scores for the breakdown display
     // Include all detected pucks; mark borderline ones (edge/line by <= 3px) as questionable
     const puckScores = scored.results.map(r => {
@@ -1898,7 +1718,7 @@
       State.testImage = null;
       video.style.display = "";
       btnTest.textContent = "Test";
-      State.detectCache = { ts: 0, pucks: [] };
+      resetTracking();
       if (video.srcObject) {
         if (State.cameras.devices.length > 1) {
           const track = video.srcObject.getVideoTracks()[0];
@@ -1928,7 +1748,8 @@
     const img = new Image();
     img.onload = () => {
       State.testImage = img;
-      State.detectCache = { ts: 0, pucks: [] };
+      resetTracking();
+      if (!video.srcObject) render();
       video.style.display = "none";
       btnTest.textContent = "Camera";
       setStatus("Test Image", "warn");
@@ -3083,10 +2904,16 @@
   // ========== OVERLAY DRAWING ==========
   function getLiveDetections() {
     const now = performance.now();
-    const interval = 300;
-    if (now - State.detectCache.ts < interval) return State.detectCache;
+    const cache = State.detectCache;
+    const singleFrame = !!State.testImage || State.mode.startsWith("calibrate");
+    if (cache && now - cache.ts < (singleFrame ? 250 : scanInterval)) return cache;
+    const videoTime = video.currentTime;
+    if (!singleFrame && cache && cache.videoTime === videoTime) {
+      return now - cache.ts < 500 ? cache : null;
+    }
 
-    const pucks = detectPucks();
+    const frame = readFrame();
+    if (!frame) return null;
 
     // ArUco drift tracking — piggyback on detection cycle, throttle to ~500ms
     // Tolerate up to 6 consecutive misses (~3s) before declaring marker lost,
@@ -3111,25 +2938,30 @@
       }
     }
 
+    const raw = detectPucks(frame);
+    const { pucks, settled } = singleFrame
+      ? { pucks: raw, settled: true }
+      : tracker.update(raw, State.config.puckRadius, now);
     let scored = null;
     if (State.mode !== "calibrate_triangle") {
       scored = scoreRound(pucks);
     }
 
     // Update hint with detection stats
-    if (State.mode === "calibrate_colors" && pucks._debug) {
-      const d = pucks._debug;
-      hintText.textContent = `Found: ${d.redBlobs} red blobs → ${d.redPucks} pucks | ${d.blueBlobs} blue blobs → ${d.bluePucks} pucks`;
+    if (State.mode === "calibrate_colors") {
+      const red = pucks.filter(p => p.team === "red").length;
+      const counts = $("#colorCounts");
+      if (counts) counts.textContent = `Detected ${red} red and ${pucks.length - red} blue`;
     }
 
-    State.detectCache = { ts: now, pucks, scored };
+    State.detectCache = { ts: now, videoTime, pucks, scored, settled };
     return State.detectCache;
   }
   
   const scale = (p) => ({ x: p.x * devicePixelRatio, y: p.y * devicePixelRatio });
   const unscale = (p) => ({ x: p.x / devicePixelRatio, y: p.y / devicePixelRatio });
   
-  function drawOverlay() {
+  function drawOverlay(live) {
     const W = overlay.width, H = overlay.height;
     ctx.clearRect(0,0,W,H);
 
@@ -3298,7 +3130,6 @@
     }
     
     // Draw detected pucks
-    const live = getLiveDetections();
     if (live && live.pucks && live.pucks.length > 0) {
       const byKey = new Map();
       if (live.scored && live.scored.results) {
@@ -3464,48 +3295,36 @@
   
   // ========== COLOR SAMPLING ==========
   function sampleColorAt(pos, team) {
-    const W = overlay.width, H = overlay.height;
-    // Use the same letterbox draw as detection so sampled pixel coords match
-    const vr = getVideoRect();
-    wctx.clearRect(0, 0, W, H);
-    wctx.drawImage(getSource(), vr.x, vr.y, vr.w, vr.h);
-
-    // Sample 5x5 area to get better average
-    let hSum = 0, sSum = 0, vSum = 0, count = 0;
-    
-    for (let dy = -2; dy <= 2; dy++) {
-      for (let dx = -2; dx <= 2; dx++) {
-        const x = Math.round(clamp(pos.x + dx, 0, W-1));
-        const y = Math.round(clamp(pos.y + dy, 0, H-1));
-        const px = wctx.getImageData(x, y, 1, 1).data;
-        const hsv = rgbToHsv(px[0], px[1], px[2]);
-        hSum += hsv.h;
-        sSum += hsv.s;
-        vSum += hsv.v;
-        count++;
-      }
+    const frame = readFrame();
+    if (!frame) return;
+    const side = 2 * Math.round(2 * devicePixelRatio) + 1;
+    const x = clamp(Math.round(pos.x) - (side - 1) / 2, 0, frame.width - side);
+    const y = clamp(Math.round(pos.y) - (side - 1) / 2, 0, frame.height - side);
+    const sample = PuckTracking.samplePlastic(wctx.getImageData(x, y, side, side).data, team);
+    const feedback = $("#colorFeedback");
+    if (!sample) {
+      if (feedback) feedback.textContent = `Couldn't see enough ${team} plastic. Sample again away from glare.`;
+      return;
     }
-    
-    const h = hSum / count;
-    const s = sSum / count;
-    const v = vSum / count;
-    
     const target = State.config[team];
-    target.hueCenter = Math.round(h);
-    target.hueRange = 25; // Default generous range
-    target.satMin = Math.max(0.2, s * 0.7);  // Be lenient
-    target.valMin = Math.max(0.15, v * 0.7); // Be lenient
-    
+    target.hueCenter = sample.h;
+    target.satMin = Math.max(0.2, sample.s * 0.7);
+    target.valMin = Math.max(0.15, sample.v * 0.7);
+    target.boardLight = PuckTracking.boardLight(frame, State.config.tri, devicePixelRatio);
     saveConfig();
-    hintText.textContent = `Sampled ${team.toUpperCase()}: H=${Math.round(h)}° S=${s.toFixed(2)} V=${v.toFixed(2)}`;
+    render();
+    $("#colorFeedback").textContent = `Sampled ${team} puck at ${sample.h}°.`;
   }
-  
+
   // ========== MAIN LOOP ==========
   function render() {
+    resetTracking({ resetLight: false });
+    State.drag = null;
     panel.innerHTML = renderPanel();
     wirePanelEvents();
 
     const calibrating = State.mode.startsWith("calibrate");
+    if (!calibrating) panel.parentElement.scrollTop = 0;
     const scoreHeader = $(".scoreHeader");
     const roundsSection = $(".rounds");
     if (scoreHeader) scoreHeader.style.display = calibrating ? "none" : "";
@@ -3525,7 +3344,9 @@
       resizeCanvases();
     }
     
-    drawOverlay();
+    const live = getLiveDetections();
+    drawOverlay(live);
+    finishScore(live);
     requestAnimationFrame(loop);
   }
   
